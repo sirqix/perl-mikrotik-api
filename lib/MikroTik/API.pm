@@ -645,7 +645,7 @@ sub _read_sentence {
     my $word = $self->_read_word();
     return if (!$word);
 
-    croak "Protocol error (sentence word does being with \"!\"\n" if ($word !~ /^!/);
+    croak "Protocol error (sentence word does not begin with \"!\", got: \"$word\")\n" if ($word !~ /^!/);
 
     do {
         push( @reply, $word );
@@ -671,7 +671,7 @@ sub _read_word {
         my $length_received = 0;
         while ( $length_received < $len ) {
             my $line = '';
-            $self->get_socket()->read( $line, $len );
+            $self->get_socket()->read( $line, $len - $length_received );
             last if !defined($line) || $line eq ''; # EOF
             $ret_line .= $line; # append to $ret_line, in case we didn't get the whole word and are going round again
             $length_received += length $line;
