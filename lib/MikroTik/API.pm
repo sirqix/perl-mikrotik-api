@@ -108,62 +108,89 @@ sub connect {
         croak 'host must be set before connect()'
     }
 
-    if ( $self->get_use_ssl ) {
-        my $socket
-            = try {
-                IO::Socket::SSL->new(
-                    PeerHost        => $self->get_host,
-                    PeerPort        => $self->get_port,
-                    Proto           => 'tcp',
-                    SSL_cipher_list => 'HIGH',
-                    SSL_verify_mode => $self->get_ssl_verify(),
-                    Timeout         => $self->get_timeout,
-                );
-            }
-            catch {
-                croak sprintf
+    my $max_attempts = 1 + ($self->get_connect_retries() || 0);
+    my $delay        = $self->get_retry_delay() || 2;
+    my $last_err;
+
+    for my $attempt (1 .. $max_attempts) {
+        $last_err = undef;
+
+        if ( $self->get_use_ssl ) {
+            my $socket
+                = try {
+                    IO::Socket::SSL->new(
+                        PeerHost        => $self->get_host,
+                        PeerPort        => $self->get_port,
+                        Proto           => 'tcp',
+                        SSL_cipher_list => 'HIGH',
+                        SSL_verify_mode => $self->get_ssl_verify(),
+                        Timeout         => $self->get_timeout,
+                    );
+                }
+                catch {
+                    $last_err = sprintf
+                        'failed connect %s:%s or ssl handshake (%s: %s)',
+                        $self->get_host,
+                        $self->get_port,
+                        $_,
+                        IO::Socket::SSL::errstr();
+                    undef;
+                };
+            if ( !$socket ) {
+                $last_err //= sprintf
                     'failed connect %s:%s or ssl handshake (%s: %s)',
                     $self->get_host,
                     $self->get_port,
-                    $_,
+                    $!,
                     IO::Socket::SSL::errstr();
-            };
-        # obsolete?
-        $socket
-            or croak sprintf
-                'failed connect %s:%s or ssl handshake (%s: %s)',
-                $self->get_host,
-                $self->get_port,
-                $!,
-                IO::Socket::SSL::errstr();
-        $self->set_socket($socket);
-    }
-    else {
-        $self->set_socket(
-            IO::Socket::IP->new(
+            } else {
+                $self->set_socket($socket);
+            }
+        }
+        else {
+            my $socket = IO::Socket::IP->new(
                 PeerHost => $self->get_host,
                 PeerPort => $self->get_port,
                 Proto    => 'tcp',
                 Timeout  => $self->get_timeout,
-            )
-            or croak sprintf
-                'failed connect %s:%s (%s)',
-                $self->get_host,
-                $self->get_port,
-                $@,
-        );
+            );
+            if ( !$socket ) {
+                $last_err = sprintf
+                    'failed connect %s:%s (%s)',
+                    $self->get_host,
+                    $self->get_port,
+                    $@;
+            } else {
+                $self->set_socket($socket);
+            }
+        }
+
+        # If we got a socket, configure it and return
+        if ( $self->get_socket ) {
+            $self->get_socket()->sockopt(SO_KEEPALIVE,1);
+            my $timeout_sec = $self->get_timeout();
+            my $timeout_struct = pack('l!l!', $timeout_sec, 0);
+            $self->get_socket()->sockopt(SO_RCVTIMEO, $timeout_struct);
+            $self->get_socket()->sockopt(SO_SNDTIMEO, $timeout_struct);
+            if ( $attempt > 1 && $self->get_debug() ) {
+                printf STDERR "[MikroTik::API] connected on attempt %d/%d\n",
+                    $attempt, $max_attempts;
+            }
+            return $self;
+        }
+
+        # Failed: retry if attempts remain
+        if ( $attempt < $max_attempts ) {
+            if ( $self->get_debug() ) {
+                printf STDERR "[MikroTik::API] connect attempt %d/%d failed: %s  retrying in %ds...\n",
+                    $attempt, $max_attempts, $last_err // 'unknown', $delay;
+            }
+            sleep $delay;
+        }
     }
-    if ( ! $self->get_socket ) {
-        croak "socket creation failed ($!)";
-    }
-    $self->get_socket()->sockopt(SO_KEEPALIVE,1);
-    # SO_RCVTIMEO and SO_SNDTIMEO require a struct timeval, not a plain integer
-    # struct timeval = { tv_sec (long), tv_usec (long) }
-    my $timeout_sec = $self->get_timeout();
-    my $timeout_struct = pack('l!l!', $timeout_sec, 0);  # seconds, microseconds
-    $self->get_socket()->sockopt(SO_RCVTIMEO, $timeout_struct);
-    $self->get_socket()->sockopt(SO_SNDTIMEO, $timeout_struct);
-    return $self;
+
+    # All attempts exhausted
+    croak $last_err // "socket creation failed ($!)";
 }
 
 =head2 $api->login()
@@ -449,6 +476,23 @@ Abort connect after $seconds of no reply from MikroTik. This _will not_ affect l
 =cut
 
 has 'timeout' => ( is => 'rw', reader => 'get_timeout', writer => 'set_timeout', isa => Int, default => 5 );
+
+=head2 $api->get_connect_retries(), $api->set_connect_retries( $count )
+
+Number of additional connection attempts after the first one fails with a timeout.
+Default 0 (no retries). Set to e.g. 2 to try up to 3 times total.
+
+=cut
+
+has 'connect_retries' => ( is => 'rw', reader => 'get_connect_retries', writer => 'set_connect_retries', isa => Int, default => 0 );
+
+=head2 $api->get_retry_delay(), $api->set_retry_delay( $seconds )
+
+Seconds to wait between connection retry attempts. Default 2.
+
+=cut
+
+has 'retry_delay' => ( is => 'rw', reader => 'get_retry_delay', writer => 'set_retry_delay', isa => Int, default => 2 );
 
 =head2 $api->get_probe_before_talk(), $api->set_probe_before_talk( $seconds )
 
