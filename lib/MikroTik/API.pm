@@ -109,11 +109,17 @@ sub connect {
     }
 
     my $max_attempts = 1 + ($self->get_connect_retries() || 0);
-    my $delay        = $self->get_retry_delay() || 2;
+    my $delay        = $self->get_retry_delay() // 2;
     my $last_err;
 
     for my $attempt (1 .. $max_attempts) {
         $last_err = undef;
+
+        # Drop any socket left from an earlier connection (e.g. the
+        # reconnect in talk() after a failed probe). Success below is
+        # judged by get_socket, so a stale socket must not survive a
+        # failed attempt.
+        $self->set_socket(undef);
 
         if ( $self->get_use_ssl ) {
             my $socket
@@ -479,7 +485,8 @@ has 'timeout' => ( is => 'rw', reader => 'get_timeout', writer => 'set_timeout',
 
 =head2 $api->get_connect_retries(), $api->set_connect_retries( $count )
 
-Number of additional connection attempts after the first one fails with a timeout.
+Number of additional connection attempts after the first one fails (timeout,
+refused, unreachable or SSL handshake failure).
 Default 0 (no retries). Set to e.g. 2 to try up to 3 times total.
 
 =cut
@@ -488,7 +495,7 @@ has 'connect_retries' => ( is => 'rw', reader => 'get_connect_retries', writer =
 
 =head2 $api->get_retry_delay(), $api->set_retry_delay( $seconds )
 
-Seconds to wait between connection retry attempts. Default 2.
+Seconds to wait between connection retry attempts. Default 2; 0 retries immediately.
 
 =cut
 
